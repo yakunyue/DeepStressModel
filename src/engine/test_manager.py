@@ -13,6 +13,8 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from src.utils.logger import setup_logger
 from src.engine.api_client import APIClient, APIResponse
 from src.utils.config import config
+from src.data.db_manager import db_manager
+from src.utils.test_item_recorder import TestItemRecorder
 
 logger = setup_logger("test_manager")
 
@@ -116,6 +118,7 @@ class TestManager(QObject):
         self.running = False
         self.test_task_id = None
         self.progress = None
+        self._item_recorder: Optional[TestItemRecorder] = None
     
     def _create_api_client(self, model_config: dict) -> APIClient:
         """创建API客户端"""
@@ -208,7 +211,8 @@ class TestManager(QObject):
     
     async def _worker(self, worker_id: str, task_queue: asyncio.Queue,
                      result_queue: asyncio.Queue, api_client: APIClient,
-                     log_file: str):
+                     log_file: str,
+                     model_name: str = ""):
         """工作协程"""
         try:
             while True:
@@ -233,6 +237,23 @@ class TestManager(QObject):
                         f.write(f"- API调用方式: {'流式输出' if is_stream_mode else '直接输出'}\n")
                     
                     response = await api_client.generate(prompt)
+                    # 逐条明细记录：异步入队写SQLite，不影响测试统计/性能
+                    if self._item_recorder:
+                        try:
+                            self._item_recorder.record(
+                                test_task_id=self.test_task_id or "",
+                                session_name=self.test_task_id or "",
+                                model_name=model_name or "",
+                                dataset_name=dataset_name,
+                                prompt=prompt,
+                                success=bool(response.success),
+                                duration=float(response.duration or 0.0),
+                                total_tokens=int(response.total_tokens or 0),
+                                total_chars=int(response.total_chars or 0),
+                                error_msg=str(response.error_msg or ""),
+                            )
+                        except Exception as e:
+                            logger.debug(f"逐条明细记录入队失败（忽略）: {e}")
                     
                     # 记录任务完成日志
                     with open(log_file, 'a', encoding='utf-8') as f:
@@ -327,6 +348,15 @@ class TestManager(QObject):
         """运行测试任务"""
         try:
             logger.info(f"[DEBUG] 开始运行测试 (ID: {test_task_id})...")
+            self.test_task_id = test_task_id
+
+            # 初始化逐条明细记录器（写入现有SQLite，后台线程写入）
+            try:
+                self._item_recorder = TestItemRecorder(db_manager.db_path)
+                logger.info("逐条明细记录已启用（写入deepstress.db）")
+            except Exception as e:
+                self._item_recorder = None
+                logger.warning(f"逐条明细记录初始化失败，将忽略: {e}")
             
             # 计算总权重和总并发数
             total_weight = sum(task.weight for task in tasks)
@@ -353,13 +383,17 @@ class TestManager(QObject):
                 f.write("-" * 50 + "\n\n")
             
             # 创建进度对象
-            # 计算实际任务数量 - 根据并发数限制每个数据集的任务数
+            # 计算实际任务数量：每个数据集最多执行 min(concurrency, len(prompts)) 条
             total_prompts = 0
+            per_dataset_counts = {}
             for task in tasks:
-                # 每个并发处理一个任务，所以任务数 = 并发数
-                task_count = task.concurrency
+                task_count = min(task.concurrency, len(task.prompts))
+                per_dataset_counts[task.dataset_name] = task_count
                 total_prompts += task_count
-                logger.info(f"数据集 {task.dataset_name} 实际执行任务数: {task_count}")
+                logger.info(f"数据集 {task.dataset_name} 实际执行任务数: {task_count} (并发={task.concurrency}, prompts={len(task.prompts)})")
+
+            if total_prompts <= 0:
+                raise ValueError("未生成任何测试任务：请检查所选数据集是否为空，或并发配置是否有效")
             
             self.progress = TestProgress(
                 test_task_id=test_task_id,
@@ -384,9 +418,10 @@ class TestManager(QObject):
             # 添加任务到队列 - 根据并发数限制每个数据集的任务数
             for task in tasks:
                 # 从prompts中随机选择任务数量的prompt
+                task_count = min(task.concurrency, len(task.prompts))
                 selected_prompts = random.sample(
                     task.prompts, 
-                    min(task.concurrency, len(task.prompts))
+                    task_count
                 )
                 
                 for prompt in selected_prompts:
@@ -408,7 +443,8 @@ class TestManager(QObject):
                         task_queue,
                         result_queue,
                         api_client,
-                        log_file
+                        log_file,
+                        (model_config or {}).get("name", "")
                     )
                 )
                 workers.append(worker)
@@ -442,6 +478,11 @@ class TestManager(QObject):
             
             # 关闭API客户端
             await api_client.close()
+
+            # 关闭逐条明细记录器（不等待flush，避免阻塞）
+            if self._item_recorder:
+                self._item_recorder.close(wait=False)
+                self._item_recorder = None
             
             # 写入测试结束信息
             with open(log_file, 'a', encoding='utf-8') as f:

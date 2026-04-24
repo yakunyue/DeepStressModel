@@ -109,12 +109,54 @@ class DatabaseManager:
                 ''')
                 self.conn.commit()
                 logger.info("已更新测试记录表结构")
-            
-            # 更新数据库版本到 2
-            if current_version != 2:
-                self.cursor.execute("INSERT INTO db_version (version) VALUES (2)")
+
+            if current_version < 3:
+                logger.info("执行数据库迁移: 版本 2 -> 3")
+                # 为test_records增加工程化统计字段（截尾均值 + 分位数）
+                # 使用DEFAULT 0.0 以兼容旧记录/旧代码路径
+                self.cursor.execute("ALTER TABLE test_records ADD COLUMN avg_response_time_trimmed REAL NOT NULL DEFAULT 0.0")
+                self.cursor.execute("ALTER TABLE test_records ADD COLUMN p50_response_time REAL NOT NULL DEFAULT 0.0")
+                self.cursor.execute("ALTER TABLE test_records ADD COLUMN p95_response_time REAL NOT NULL DEFAULT 0.0")
+                self.cursor.execute("ALTER TABLE test_records ADD COLUMN p99_response_time REAL NOT NULL DEFAULT 0.0")
                 self.conn.commit()
-                logger.info("数据库版本已更新到 2")
+                logger.info("已为测试记录表增加工程化统计字段")
+
+            if current_version < 4:
+                logger.info("执行数据库迁移: 版本 3 -> 4")
+                self.cursor.execute("ALTER TABLE test_records ADD COLUMN p90_response_time REAL NOT NULL DEFAULT 0.0")
+                self.conn.commit()
+                logger.info("已为测试记录表增加P90字段")
+
+            if current_version < 5:
+                logger.info("执行数据库迁移: 版本 4 -> 5")
+                # 新增逐条明细记录表
+                self.cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS test_item_records (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        created_at REAL NOT NULL,
+                        test_task_id TEXT NOT NULL,
+                        session_name TEXT NOT NULL,
+                        model_name TEXT NOT NULL,
+                        dataset_name TEXT NOT NULL,
+                        prompt_sha256 TEXT NOT NULL,
+                        prompt_preview TEXT NOT NULL,
+                        success INTEGER NOT NULL,
+                        duration REAL NOT NULL,
+                        total_tokens INTEGER NOT NULL,
+                        total_chars INTEGER NOT NULL,
+                        error_msg TEXT
+                    )
+                ''')
+                self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_test_item_records_task ON test_item_records(test_task_id)")
+                self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_test_item_records_created ON test_item_records(created_at)")
+                self.conn.commit()
+                logger.info("已创建逐条明细记录表 test_item_records")
+            
+            # 更新数据库版本到最新
+            if current_version != 5:
+                self.cursor.execute("INSERT INTO db_version (version) VALUES (5)")
+                self.conn.commit()
+                logger.info("数据库版本已更新到 5")
                 
         except Exception as e:
             logger.error(f"数据库迁移失败: {e}", exc_info=True)
@@ -199,6 +241,11 @@ class DatabaseManager:
                     successful_tasks INTEGER NOT NULL,
                     failed_tasks INTEGER NOT NULL,
                     avg_response_time REAL NOT NULL,
+                    avg_response_time_trimmed REAL NOT NULL DEFAULT 0.0,
+                    p50_response_time REAL NOT NULL DEFAULT 0.0,
+                    p90_response_time REAL NOT NULL DEFAULT 0.0,
+                    p95_response_time REAL NOT NULL DEFAULT 0.0,
+                    p99_response_time REAL NOT NULL DEFAULT 0.0,
                     avg_generation_speed REAL NOT NULL,
                     total_chars INTEGER NOT NULL,
                     total_tokens INTEGER NOT NULL,
@@ -210,12 +257,77 @@ class DatabaseManager:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
+
+            # 创建逐条明细记录表
+            self.cursor.execute('''
+                CREATE TABLE IF NOT EXISTS test_item_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at REAL NOT NULL,
+                    test_task_id TEXT NOT NULL,
+                    session_name TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    dataset_name TEXT NOT NULL,
+                    prompt_sha256 TEXT NOT NULL,
+                    prompt_preview TEXT NOT NULL,
+                    success INTEGER NOT NULL,
+                    duration REAL NOT NULL,
+                    total_tokens INTEGER NOT NULL,
+                    total_chars INTEGER NOT NULL,
+                    error_msg TEXT
+                )
+            ''')
+            self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_test_item_records_task ON test_item_records(test_task_id)")
+            self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_test_item_records_created ON test_item_records(created_at)")
             
             self.conn.commit()
             logger.info("数据库表初始化完成")
         except Exception as e:
             logger.error(f"初始化数据库表失败: {e}", exc_info=True)
             raise
+
+    def get_test_item_records(self, test_task_id: str, limit: int = 2000, offset: int = 0) -> List[Dict]:
+        """获取某次测试的逐条明细记录（按时间倒序）"""
+        try:
+            self.cursor.execute(
+                '''
+                SELECT
+                    id, created_at, test_task_id, session_name, model_name, dataset_name,
+                    prompt_sha256, prompt_preview, success, duration, total_tokens, total_chars, error_msg
+                FROM test_item_records
+                WHERE test_task_id = ?
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                ''',
+                (test_task_id, int(limit), int(offset)),
+            )
+            rows = self.cursor.fetchall()
+            records = []
+            for row in rows:
+                r = dict(row)
+                r["id"] = int(r["id"])
+                r["created_at"] = float(r["created_at"])
+                r["success"] = int(r["success"])
+                r["duration"] = float(r["duration"])
+                r["total_tokens"] = int(r["total_tokens"])
+                r["total_chars"] = int(r["total_chars"])
+                records.append(r)
+            return records
+        except Exception as e:
+            logger.error(f"获取逐条明细记录失败: {e}", exc_info=True)
+            return []
+
+    def clear_test_item_records(self, test_task_id: Optional[str] = None) -> bool:
+        """清空逐条明细记录（可按test_task_id清空）"""
+        try:
+            if test_task_id:
+                self.cursor.execute("DELETE FROM test_item_records WHERE test_task_id = ?", (test_task_id,))
+            else:
+                self.cursor.execute("DELETE FROM test_item_records")
+            self.conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"清空逐条明细记录失败: {e}", exc_info=True)
+            return False
 
     def _init_default_data(self):
         """初始化默认数据"""
@@ -458,7 +570,9 @@ class DatabaseManager:
                 SELECT 
                     test_task_id, session_name, model_name, concurrency,
                     total_tasks, successful_tasks, failed_tasks,
-                    avg_response_time, avg_generation_speed, total_chars,
+                    avg_response_time, avg_response_time_trimmed,
+                    p50_response_time, p90_response_time, p95_response_time, p99_response_time,
+                    avg_generation_speed, total_chars,
                     total_tokens, avg_tps, total_time, current_speed,
                     test_time, log_file, created_at
                 FROM test_records 
@@ -476,6 +590,11 @@ class DatabaseManager:
                 record["total_chars"] = int(record["total_chars"])
                 record["total_tokens"] = int(record["total_tokens"])
                 record["avg_response_time"] = float(record["avg_response_time"])
+                record["avg_response_time_trimmed"] = float(record.get("avg_response_time_trimmed", 0.0))
+                record["p50_response_time"] = float(record.get("p50_response_time", 0.0))
+                record["p90_response_time"] = float(record.get("p90_response_time", 0.0))
+                record["p95_response_time"] = float(record.get("p95_response_time", 0.0))
+                record["p99_response_time"] = float(record.get("p99_response_time", 0.0))
                 record["avg_generation_speed"] = float(record["avg_generation_speed"])
                 record["current_speed"] = float(record["current_speed"])
                 record["avg_tps"] = float(record["avg_tps"])
@@ -536,6 +655,16 @@ class DatabaseManager:
                 record["total_chars"] = int(record["total_chars"])
                 record["total_tokens"] = int(record["total_tokens"])
                 record["avg_response_time"] = float(record["avg_response_time"])
+                if "avg_response_time_trimmed" in record:
+                    record["avg_response_time_trimmed"] = float(record["avg_response_time_trimmed"])
+                if "p50_response_time" in record:
+                    record["p50_response_time"] = float(record["p50_response_time"])
+                if "p90_response_time" in record:
+                    record["p90_response_time"] = float(record["p90_response_time"])
+                if "p95_response_time" in record:
+                    record["p95_response_time"] = float(record["p95_response_time"])
+                if "p99_response_time" in record:
+                    record["p99_response_time"] = float(record["p99_response_time"])
                 record["avg_generation_speed"] = float(record["avg_generation_speed"])
                 record["current_speed"] = float(record["current_speed"])
                 record["avg_tps"] = float(record["avg_tps"])
@@ -562,10 +691,12 @@ class DatabaseManager:
                 REPLACE INTO test_records (
                     test_task_id, session_name, model_name, concurrency,
                     total_tasks, successful_tasks, failed_tasks,
-                    avg_response_time, avg_generation_speed, total_chars,
+                    avg_response_time, avg_response_time_trimmed,
+                    p50_response_time, p90_response_time, p95_response_time, p99_response_time,
+                    avg_generation_speed, total_chars,
                     total_tokens, avg_tps, total_time, current_speed,
                     test_time, log_file
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 record["test_task_id"],
                 record["session_name"],
@@ -575,6 +706,11 @@ class DatabaseManager:
                 record["successful_tasks"],
                 record["failed_tasks"],
                 record["avg_response_time"],
+                record.get("avg_response_time_trimmed", record["avg_response_time"]),
+                record.get("p50_response_time", 0.0),
+                record.get("p90_response_time", 0.0),
+                record.get("p95_response_time", 0.0),
+                record.get("p99_response_time", 0.0),
                 record["avg_generation_speed"],
                 record["total_chars"],
                 record["total_tokens"],

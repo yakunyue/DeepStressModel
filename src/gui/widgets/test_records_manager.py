@@ -54,8 +54,18 @@ class TestRecordsManager:
                 "failed_tasks": 0,
                 "total_tokens": 0,
                 "total_chars": 0,
+                # 累计所有成功请求的响应耗时（sum of APIResponse.duration）
+                "sum_response_time": 0.0,
+                # 保存成功请求的响应耗时样本（用于截尾均值/分位数）
+                "response_time_samples": [],
                 "total_time": 0.0,
                 "avg_response_time": 0.0,
+                # 工程化指标：截尾均值 + 分位数
+                "avg_response_time_trimmed": 0.0,
+                "p50_response_time": 0.0,
+                "p90_response_time": 0.0,
+                "p95_response_time": 0.0,
+                "p99_response_time": 0.0,
                 "avg_generation_speed": 0.0,
                 "current_speed": 0.0,
                 "avg_tps": 0.0,
@@ -82,10 +92,18 @@ class TestRecordsManager:
                     "total": dataset_tasks,  # 使用并发数作为任务数
                     "successful": 0,
                     "failed": 0,
+                    # 累计该数据集所有成功请求的响应耗时（sum of APIResponse.duration）
+                    "sum_response_time": 0.0,
+                    "response_time_samples": [],
                     "total_time": 0.0,
                     "total_tokens": 0,
                     "total_chars": 0,
                     "avg_response_time": 0.0,
+                    "avg_response_time_trimmed": 0.0,
+                    "p50_response_time": 0.0,
+                    "p90_response_time": 0.0,
+                    "p95_response_time": 0.0,
+                    "p99_response_time": 0.0,
                     "avg_generation_speed": 0.0,
                     "current_speed": 0.0,
                     "weight": weight,
@@ -144,6 +162,11 @@ class TestRecordsManager:
                         "datasets",
                         "status",
                         "avg_response_time",
+                        "avg_response_time_trimmed",
+                        "p50_response_time",
+                        "p90_response_time",
+                        "p95_response_time",
+                        "p99_response_time",
                         "avg_generation_speed",
                         "current_speed",
                         "avg_tps",
@@ -152,9 +175,13 @@ class TestRecordsManager:
                         if key in self.current_test_records:
                             results_tab.current_records[key] = self.current_test_records[key]
                 
-                # 保存记录
-                results_tab._save_test_records()
-                logger.debug("测试记录已同步到 results_tab")
+                # 进行中的测试只更新UI内存态，不落库；结束/错误才写入数据库
+                status = self.current_test_records.get("status", "running")
+                if status in ["completed", "error"]:
+                    results_tab._save_test_records()
+                    logger.debug("测试记录已同步并保存到数据库")
+                else:
+                    logger.debug("测试进行中：仅同步到UI，不保存到数据库")
             else:
                 logger.warning("未提供 results_tab，无法保存测试记录")
                 

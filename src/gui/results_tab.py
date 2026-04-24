@@ -19,6 +19,87 @@ import csv
 
 logger = setup_logger("results_tab")
 
+class TestItemDetailsDialog(QDialog):
+    def __init__(self, test_task_id: str, session_name: str, parent=None):
+        super().__init__(parent)
+        self.test_task_id = test_task_id
+        self.session_name = session_name
+        self.language_manager = LanguageManager()
+        self._init_ui()
+        self._load()
+
+        self.language_manager.language_changed.connect(self._update_ui_text)
+
+    def _init_ui(self):
+        self.setWindowTitle(f"逐条明细 - {self.session_name}")
+        layout = QVBoxLayout()
+
+        toolbar = QHBoxLayout()
+        refresh_btn = QPushButton("刷新")
+        refresh_btn.clicked.connect(self._load)
+        toolbar.addWidget(refresh_btn)
+
+        clear_btn = QPushButton("清空该会话明细")
+        clear_btn.clicked.connect(self._clear_current)
+        toolbar.addWidget(clear_btn)
+
+        toolbar.addStretch()
+        layout.addLayout(toolbar)
+
+        self.table = QTableWidget()
+        self.table.setColumnCount(7)
+        self.table.setHorizontalHeaderLabels([
+            "时间",
+            "数据集",
+            "成功",
+            "耗时(s)",
+            "Tokens",
+            "字符数",
+            "Prompt预览/错误",
+        ])
+
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+
+        layout.addWidget(self.table)
+        self.setLayout(layout)
+        self.resize(1000, 600)
+
+    def _update_ui_text(self):
+        pass
+
+    def _load(self):
+        records = db_manager.get_test_item_records(self.test_task_id, limit=2000, offset=0)
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(records))
+        for row, r in enumerate(records):
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["created_at"]))
+            self.table.setItem(row, 0, QTableWidgetItem(ts))
+            self.table.setItem(row, 1, QTableWidgetItem(r["dataset_name"]))
+            self.table.setItem(row, 2, QTableWidgetItem("是" if r["success"] else "否"))
+            self.table.setItem(row, 3, QTableWidgetItem(f"{r['duration']:.3f}"))
+            self.table.setItem(row, 4, QTableWidgetItem(str(r["total_tokens"])))
+            self.table.setItem(row, 5, QTableWidgetItem(str(r["total_chars"])))
+            tail = r.get("error_msg") or r.get("prompt_preview") or ""
+            self.table.setItem(row, 6, QTableWidgetItem(tail))
+
+    def _clear_current(self):
+        ok = QMessageBox.question(
+            self,
+            "确认",
+            f"确定要清空该会话的逐条明细吗？\n\n{self.session_name}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if ok != QMessageBox.StandardButton.Yes:
+            return
+
+        if db_manager.clear_test_item_records(self.test_task_id):
+            self._load()
+        else:
+            QMessageBox.warning(self, "错误", "清空失败，请查看日志。")
+
+
 class ResultsTab(QWidget):
     """测试结果显示标签页"""
     def __init__(self, parent=None):
@@ -46,6 +127,11 @@ class ResultsTab(QWidget):
         clear_btn = QPushButton(self.tr('clear_logs'))
         clear_btn.clicked.connect(self._clear_logs)
         toolbar.addWidget(clear_btn)
+
+        # 清空逐条明细按钮
+        clear_items_btn = QPushButton("清空逐条明细")
+        clear_items_btn.clicked.connect(self._clear_test_items)
+        toolbar.addWidget(clear_items_btn)
         
         toolbar.addStretch()
         layout.addLayout(toolbar)
@@ -57,7 +143,7 @@ class ResultsTab(QWidget):
             "会话名称",
             "完成/总数",
             "成功率",
-            "平均响应时间",
+            "响应时间(截尾均值/P95)",
             "平均生成速度",
             "当前速度",
             "总字符数",
@@ -86,7 +172,7 @@ class ResultsTab(QWidget):
             8: 100,  # 总耗时
             9: 150,  # 模型名称
             10: 80,  # 并发数
-            11: 80   # 操作
+            11: 130  # 操作（日志/删除/详情）
         }
         
         # 应用最小宽度
@@ -156,8 +242,14 @@ class ResultsTab(QWidget):
             success_rate = (record['successful_tasks'] / record['total_tasks'] * 100) if record['total_tasks'] > 0 else 0
             self.result_table.setItem(row, 2, QTableWidgetItem(f"{success_rate:.1f}%"))
             
-            # 设置平均响应时间
-            self.result_table.setItem(row, 3, QTableWidgetItem(f"{record['avg_response_time']:.1f}s"))
+            # 设置响应时间（工程化展示：截尾均值 + P95，同时保留均值便于对比）
+            trimmed = record.get("avg_response_time_trimmed", None)
+            p95 = record.get("p95_response_time", None)
+            if trimmed is None or p95 is None:
+                avg_cell = f"{record['avg_response_time']:.1f}s"
+            else:
+                avg_cell = f"{float(trimmed):.1f}s / P95 {float(p95):.1f}s (均值 {float(record['avg_response_time']):.1f}s)"
+            self.result_table.setItem(row, 3, QTableWidgetItem(avg_cell))
             
             # 设置平均生成速度
             self.result_table.setItem(row, 4, QTableWidgetItem(f"{record['avg_generation_speed']:.1f}字/秒"))
@@ -197,6 +289,12 @@ class ResultsTab(QWidget):
             delete_btn.setFixedWidth(40)  # 设置固定宽度
             delete_btn.clicked.connect(lambda: self._delete_record(record['session_name']))
             button_layout.addWidget(delete_btn)
+
+            # 逐条明细按钮
+            details_btn = QPushButton("详情")
+            details_btn.setFixedWidth(40)
+            details_btn.clicked.connect(lambda: self._view_details(record))
+            button_layout.addWidget(details_btn)
             
             button_widget.setLayout(button_layout)
             self.result_table.setCellWidget(row, 11, button_widget)
@@ -250,6 +348,22 @@ class ResultsTab(QWidget):
         
         dialog.setLayout(layout)
         dialog.exec()
+
+    def _view_details(self, record: dict):
+        try:
+            test_task_id = record.get("test_task_id")
+            if not test_task_id:
+                QMessageBox.information(self, "提示", "该记录缺少 test_task_id，无法查看逐条明细。")
+                return
+            dlg = TestItemDetailsDialog(
+                test_task_id=test_task_id,
+                session_name=record.get("session_name", test_task_id),
+                parent=self
+            )
+            dlg.exec()
+        except Exception as e:
+            logger.error(f"打开逐条明细失败: {e}", exc_info=True)
+            QMessageBox.warning(self, "错误", f"打开逐条明细失败: {e}")
     
     def _delete_record(self, session_name: str):
         """删除测试记录"""
@@ -303,6 +417,7 @@ class ResultsTab(QWidget):
                 writer.writerow([
                     "测试时间", "模型名称", "并发数", "总任务数",
                     "成功任务数", "失败任务数", "平均响应时间(ms)",
+                    "截尾平均响应时间(ms)", "P50响应时间(ms)", "P90响应时间(ms)", "P95响应时间(ms)", "P99响应时间(ms)",
                     "平均生成速度(字符/秒)", "总Token数",
                     "平均TPS", "总耗时(ms)"
                 ])
@@ -316,11 +431,16 @@ class ResultsTab(QWidget):
                         record["total_tasks"],
                         record["successful_tasks"],
                         record["failed_tasks"],
-                        record["avg_response_time"],
+                        record["avg_response_time"] * 1000.0,
+                        record.get("avg_response_time_trimmed", record["avg_response_time"]) * 1000.0,
+                        record.get("p50_response_time", 0.0) * 1000.0,
+                        record.get("p90_response_time", 0.0) * 1000.0,
+                        record.get("p95_response_time", 0.0) * 1000.0,
+                        record.get("p99_response_time", 0.0) * 1000.0,
                         record["avg_generation_speed"],
                         record["total_tokens"],
                         record["avg_tps"],
-                        record["total_time"]
+                        record["total_time"] * 1000.0
                     ])
             
             QMessageBox.information(self, self.tr('success'), self.tr('export_success'))
@@ -342,6 +462,22 @@ class ResultsTab(QWidget):
                 QMessageBox.information(self, self.tr('success'), self.tr('logs_cleared'))
             else:
                 QMessageBox.warning(self, self.tr('warning'), "清除日志文件时发生错误")
+
+    def _clear_test_items(self):
+        ok = QMessageBox.question(
+            self,
+            "确认",
+            "确定要清空所有会话的逐条明细记录吗？该操作不可恢复。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if ok != QMessageBox.StandardButton.Yes:
+            return
+
+        if db_manager.clear_test_item_records(None):
+            QMessageBox.information(self, "完成", "已清空所有逐条明细记录。")
+        else:
+            QMessageBox.warning(self, "错误", "清空失败，请查看日志。")
     
     def tr(self, key):
         """翻译文本"""
@@ -437,6 +573,11 @@ class ResultsTab(QWidget):
                 "successful_tasks": successful_tasks,
                 "failed_tasks": failed_tasks,
                 "avg_response_time": avg_response_time,
+                    "avg_response_time_trimmed": self.current_records.get("avg_response_time_trimmed", avg_response_time),
+                    "p50_response_time": self.current_records.get("p50_response_time", 0.0),
+                    "p90_response_time": self.current_records.get("p90_response_time", 0.0),
+                    "p95_response_time": self.current_records.get("p95_response_time", 0.0),
+                    "p99_response_time": self.current_records.get("p99_response_time", 0.0),
                 "avg_generation_speed": avg_generation_speed,
                 "total_chars": total_chars,
                 "total_tokens": total_tokens,
@@ -509,7 +650,7 @@ class ResultsTab(QWidget):
             self.tr('session_name'),
             self.tr('completion_total'),
             self.tr('success_rate'),
-            self.tr('avg_response_time'),
+            "响应时间(截尾均值/P95)",
             self.tr('avg_generation_speed'),
             self.tr('current_speed'),
             self.tr('total_chars'),

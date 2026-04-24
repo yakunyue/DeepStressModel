@@ -57,6 +57,7 @@ from src.gui.widgets.test_thread import TestThread
 from src.gui.widgets.dataset_list_item import DatasetListItem
 from src.gui.widgets.test_records_manager import TestRecordsManager
 from src.gui.widgets.test_executor import TestExecutor
+from src.utils.stats import trimmed_mean_drop_1, percentile_nearest_rank
 
 # 设置日志记录器
 logger = setup_logger("test_tab")
@@ -786,9 +787,24 @@ class TestTab(QWidget):
                 dataset_stats["successful"] += 1
                 dataset_stats["total_tokens"] += response.total_tokens
                 dataset_stats["total_chars"] += response.total_chars
+                # 累计响应耗时，用于平均响应时间
+                dataset_stats.setdefault("sum_response_time", 0.0)
+                dataset_stats["sum_response_time"] += float(response.duration or 0.0)
+                dataset_stats.setdefault("response_time_samples", [])
+                dataset_stats["response_time_samples"].append(float(response.duration or 0.0))
                 
                 # 更新平均值
                 if dataset_stats["successful"] > 0:
+                    dataset_stats["avg_response_time"] = (
+                        dataset_stats["sum_response_time"] / dataset_stats["successful"]
+                    )
+                    # 工程化统计：截尾均值 + 分位数
+                    samples = dataset_stats.get("response_time_samples", [])
+                    dataset_stats["avg_response_time_trimmed"] = trimmed_mean_drop_1(samples)
+                    dataset_stats["p50_response_time"] = percentile_nearest_rank(samples, 50)
+                    dataset_stats["p90_response_time"] = percentile_nearest_rank(samples, 90)
+                    dataset_stats["p95_response_time"] = percentile_nearest_rank(samples, 95)
+                    dataset_stats["p99_response_time"] = percentile_nearest_rank(samples, 99)
                     # 计算实际耗时
                     current_time = time.time()
                     dataset_stats["total_time"] = current_time - \
@@ -815,6 +831,11 @@ class TestTab(QWidget):
                 current_records["successful_tasks"] += 1
                 current_records["total_tokens"] += response.total_tokens
                 current_records["total_chars"] += response.total_chars
+                # 累计总体响应耗时，用于平均响应时间
+                current_records.setdefault("sum_response_time", 0.0)
+                current_records["sum_response_time"] += float(response.duration or 0.0)
+                current_records.setdefault("response_time_samples", [])
+                current_records["response_time_samples"].append(float(response.duration or 0.0))
                 
                 # 计算总体实际耗时和平均值
                 current_time = time.time()
@@ -822,6 +843,16 @@ class TestTab(QWidget):
                     current_records["start_time"]
                 
                 if current_records["successful_tasks"] > 0:
+                    current_records["avg_response_time"] = (
+                        current_records["sum_response_time"] / current_records["successful_tasks"]
+                    )
+                    # 工程化统计：截尾均值 + 分位数
+                    samples = current_records.get("response_time_samples", [])
+                    current_records["avg_response_time_trimmed"] = trimmed_mean_drop_1(samples)
+                    current_records["p50_response_time"] = percentile_nearest_rank(samples, 50)
+                    current_records["p90_response_time"] = percentile_nearest_rank(samples, 90)
+                    current_records["p95_response_time"] = percentile_nearest_rank(samples, 95)
+                    current_records["p99_response_time"] = percentile_nearest_rank(samples, 99)
                     if current_records["total_time"] > 0:
                         # 考虑总并发数计算总体平均生成速度
                         current_records["avg_generation_speed"] = (
